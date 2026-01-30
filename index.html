@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>断面流速法 流量計算アプリ</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        @media print {
+            .no-print, .side-panel-ui, button { display: none !important; }
+            body { background: white !important; padding: 0 !important; }
+            .print-area { width: 100% !important; margin: 0 !important; box-shadow: none !important; border: none !important; }
+            canvas { max-width: 100% !important; height: auto !important; border: 1px solid #eee; }
+        }
+        input::-webkit-outer-spin-button, input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    </style>
+</head>
+<body class="bg-slate-100 min-h-screen">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // Icon Component using Lucide
+        const Icon = ({ name, size = 16, className = "" }) => {
+            const iconRef = useRef(null);
+            useEffect(() => {
+                if (window.lucide) {
+                    window.lucide.createIcons({
+                        attrs: {
+                            'stroke-width': 2,
+                            'class': className,
+                            'width': size,
+                            'height': size
+                        }
+                    });
+                }
+            }, [name, size, className]);
+            return <i data-lucide={name} className={className}></i>;
+        };
+
+        const App = () => {
+            const [basicInfo, setBasicInfo] = useState({
+                location: '',
+                date: new Date().toISOString().split('T')[0],
+                waterTemp: '',
+                ph: '',
+                ec: '',
+                memo: ''
+            });
+
+            const [config, setConfig] = useState({ riverWidth: 0, pitch: 0.1 });
+            const [points, setPoints] = useState([]);
+            const [showResults, setShowResults] = useState(false);
+            const [isMinimized, setIsMinimized] = useState(false);
+            const canvasRef = useRef(null);
+
+            const generatePoints = () => {
+                if (config.riverWidth <= 0 || config.pitch <= 0) return;
+                const count = Math.round(config.riverWidth / config.pitch) + 1;
+                const newPoints = Array.from({ length: count }, (_, i) => {
+                    const distance = i * config.pitch;
+                    const isMeasurementPoint = i > 0 && i < count - 1 && i % 2 !== 0;
+                    return {
+                        id: `point-${i}`,
+                        distance: distance.toFixed(2),
+                        depth: 0,
+                        isMeasurementPoint,
+                        method: '1-point',
+                        velocities: { v20: [null, null, null], v60: [null, null, null], v80: [null, null, null] }
+                    };
+                });
+                setPoints(newPoints);
+                setShowResults(false);
+            };
+
+            const updatePointDepth = (index, value) => {
+                const depth = parseFloat(value) || 0;
+                const newPoints = [...points];
+                newPoints[index].depth = depth;
+                newPoints[index].method = depth < 40 ? '1-point' : '2-point';
+                setPoints(newPoints);
+            };
+
+            const updateVelocity = (pointIndex, layer, vIndex, value) => {
+                const val = value === '' ? null : parseFloat(value);
+                const newPoints = [...points];
+                newPoints[pointIndex].velocities[layer][vIndex] = val;
+                setPoints(newPoints);
+            };
+
+            const addMeasurementSlot = (pIdx, layer) => {
+                const newPoints = [...points];
+                if (newPoints[pIdx].velocities[layer].length < 5) {
+                    newPoints[pIdx].velocities[layer].push(null);
+                    setPoints(newPoints);
+                }
+            };
+
+            const getAvgV = (arr) => {
+                const v = arr.filter(x => x !== null);
+                return v.length === 0 ? 0 : v.reduce((a, b) => a + b, 0) / v.length;
+            };
+
+            const getVMean = (p) => {
+                if (!p || p.depth <= 0) return 0;
+                if (p.method === '1-point') return getAvgV(p.velocities.v60);
+                return (getAvgV(p.velocities.v20) + getAvgV(p.velocities.v80)) / 2;
+            };
+
+            const getAnalysis = () => {
+                const res = [];
+                if (points.length < 2) return res;
+                for (let i = 0; i < points.length - 1; i++) {
+                    const p1 = points[i];
+                    const p2 = points[i+1];
+                    const w = parseFloat(p2.distance) - parseFloat(p1.distance);
+                    const dAvg = ((p1.depth + p2.depth) / 2) / 100;
+                    const area = w * dAvg;
+                    let v_cm = 0;
+                    if (p2.isMeasurementPoint) v_cm = getVMean(p2);
+                    else if (p1.isMeasurementPoint) v_cm = getVMean(p1);
+                    else {
+                        const mPoints = points.filter(p => p.isMeasurementPoint);
+                        if (mPoints.length > 0) {
+                            const mid = parseFloat(p1.distance) + w/2;
+                            const near = mPoints.reduce((p, c) => Math.abs(parseFloat(c.distance) - mid) < Math.abs(parseFloat(p.distance) - mid) ? c : p);
+                            v_cm = getVMean(near);
+                        }
+                    }
+                    const v_m = v_cm / 100;
+                    res.push({ xStart: parseFloat(p1.distance), xEnd: parseFloat(p2.distance), area, velocity: v_m, discharge: area * v_m });
+                }
+                return res;
+            };
+
+            const analysis = getAnalysis();
+            const qSum = analysis.reduce((acc, c) => acc + c.discharge, 0);
+
+            useEffect(() => {
+                if (!canvasRef.current || points.length === 0) return;
+                const canvas = canvasRef.current;
+                const ctx = canvas.getContext('2d');
+                const dpr = window.devicePixelRatio || 1;
+                const rect = canvas.getBoundingClientRect();
+                canvas.width = rect.width * dpr;
+                canvas.height = rect.height * dpr;
+                ctx.scale(dpr, dpr);
+                const w = rect.width, h = rect.height, pad = 50;
+                const dW = w - pad * 2, dH = h - pad * 2;
+                ctx.clearRect(0, 0, w, h);
+                const maxD = Math.max(...points.map(p => p.depth), 10);
+                const tW = config.riverWidth;
+
+                ctx.beginPath();
+                ctx.moveTo(pad, pad);
+                points.forEach(p => ctx.lineTo(pad + (parseFloat(p.distance) / tW) * dW, pad + (p.depth / maxD) * dH));
+                ctx.lineTo(pad + dW, pad);
+                ctx.fillStyle = '#f0f9ff'; ctx.fill();
+
+                if (showResults) {
+                    analysis.forEach(s => {
+                        const xM = pad + (((s.xStart + s.xEnd) / 2) / tW) * dW;
+                        ctx.fillStyle = '#0369a1'; ctx.font = 'bold 8px sans-serif'; ctx.textAlign = 'center';
+                        const yB = pad + dH + 15;
+                        ctx.fillText(`A:${s.area.toFixed(3)}`, xM, yB);
+                        ctx.fillText(`V:${s.velocity.toFixed(2)}`, xM, yB + 10);
+                        ctx.fillText(`q:${s.discharge.toFixed(4)}`, xM, yB + 20);
+                    });
+                }
+
+                ctx.beginPath();
+                ctx.moveTo(pad, pad);
+                points.forEach(p => ctx.lineTo(pad + (parseFloat(p.distance) / tW) * dW, pad + (p.depth / maxD) * dH));
+                ctx.strokeStyle = '#0ea5e9'; ctx.lineWidth = 2; ctx.stroke();
+
+                points.forEach((p, i) => {
+                    const x = pad + (parseFloat(p.distance) / tW) * dW, y = pad + (p.depth / maxD) * dH;
+                    ctx.beginPath(); ctx.setLineDash([2, 2]); ctx.moveTo(x, pad); ctx.lineTo(x, y);
+                    ctx.strokeStyle = '#cbd5e1'; ctx.stroke(); ctx.setLineDash([]);
+                    ctx.beginPath(); ctx.arc(x, y, p.isMeasurementPoint ? 4 : 2, 0, Math.PI * 2);
+                    ctx.fillStyle = p.isMeasurementPoint ? '#ef4444' : '#64748b'; ctx.fill();
+                    if (i % 2 === 0 || i === points.length - 1) {
+                        ctx.fillStyle = '#64748b'; ctx.font = '9px sans-serif'; ctx.textAlign = 'center';
+                        ctx.fillText(`${p.distance}m`, x, pad - 10);
+                    }
+                });
+            }, [points, config, showResults]);
+
+            return (
+                <div className="flex flex-col md:flex-row min-h-screen">
+                    {/* Main Content */}
+                    <main className={`flex-1 p-4 md:p-8 space-y-6 transition-all duration-300 ${showResults && !isMinimized ? 'md:mr-80' : ''} print-area`}>
+                        <header className="flex items-center gap-3 bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+                            <div className="bg-blue-600 p-2 rounded-xl text-white"><Icon name="droplets" size={24}/></div>
+                            <h1 className="text-xl font-bold text-slate-800">断面流速法 流量計算アプリ</h1>
+                        </header>
+
+                        {/* Basic Info */}
+                        <section className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+                            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+                                <div className="space-y-1">
+                                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">地点名</label>
+                                    <input type="text" className="w-full border-b py-1 outline-none focus:border-blue-500 text-sm" value={basicInfo.location} onChange={e => setBasicInfo({...basicInfo, location: e.target.value})} />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">日時</label>
+                                    <input type="date" className="w-full border-b py-1 text-sm" value={basicInfo.date} onChange={e => setBasicInfo({...basicInfo, date: e.target.value})} />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">水温 (°C)</label>
+                                    <input type="number" step="0.1" className="w-full border-b py-1 text-sm" value={basicInfo.waterTemp} onChange={e => setBasicInfo({...basicInfo, waterTemp: e.target.value})} />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">pH</label>
+                                    <input type="number" step="0.1" className="w-full border-b py-1 text-sm" value={basicInfo.ph} onChange={e => setBasicInfo({...basicInfo, ph: e.target.value})} />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">EC (mS/m)</label>
+                                    <input type="number" step="0.1" className="w-full border-b py-1 text-sm" value={basicInfo.ec} onChange={e => setBasicInfo({...basicInfo, ec: e.target.value})} />
+                                </div>
+                            </div>
+                            <div className="pt-3 border-t border-slate-100">
+                                <label className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1 mb-1"><Icon name="message-square" size={10}/> 備考・現地の状況</label>
+                                <textarea className="w-full bg-slate-50 border rounded-xl p-3 text-sm outline-none focus:ring-2 focus:ring-blue-100" rows="2" value={basicInfo.memo} onChange={e => setBasicInfo({...basicInfo, memo: e.target.value})} placeholder="天候、現地の流況など..."></textarea>
+                            </div>
+                        </section>
+
+                        {/* Diagram */}
+                        <section className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+                            <h3 className="font-bold text-sm mb-3 flex items-center gap-2 text-slate-700"><Icon name="layout" size={16}/> 断面模式図</h3>
+                            <div className="h-64 bg-slate-50 rounded-xl border border-slate-100 overflow-hidden relative">
+                                <canvas ref={canvasRef} className="w-full h-full" />
+                            </div>
+                        </section>
+
+                        {/* Config & Input */}
+                        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
+                            <section className="lg:col-span-1 bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+                                <h3 className="font-bold text-sm text-slate-700 flex items-center gap-2"><Icon name="map-pin" size={16}/> 断面設定</h3>
+                                <div className="space-y-3">
+                                    <div>
+                                        <label className="text-[9px] font-bold text-slate-500 uppercase">流路幅 (m)</label>
+                                        <input type="number" className="w-full bg-slate-50 border rounded-lg p-2 text-sm mt-1" value={config.riverWidth || ''} onChange={e => setConfig({...config, riverWidth: parseFloat(e.target.value) || 0})} />
+                                    </div>
+                                    <div>
+                                        <label className="text-[9px] font-bold text-slate-500 uppercase">ピッチ (m)</label>
+                                        <input type="number" className="w-full bg-slate-50 border rounded-lg p-2 text-sm mt-1" value={config.pitch || ''} onChange={e => setConfig({...config, pitch: parseFloat(e.target.value) || 0})} />
+                                    </div>
+                                    <button onClick={generatePoints} className="w-full bg-blue-600 text-white font-bold py-3 rounded-xl text-sm shadow-lg hover:bg-blue-700 active:scale-95 transition-all">テーブル作成</button>
+                                </div>
+                            </section>
+
+                            <section className="lg:col-span-3 space-y-4">
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                    {points.map((p, idx) => (
+                                        <div key={p.id} className={`bg-white p-4 rounded-2xl border ${p.isMeasurementPoint ? 'border-blue-200' : 'border-slate-100'}`}>
+                                            <div className="flex justify-between items-center mb-3">
+                                                <span className="font-black text-xs text-slate-500">測点 {idx} : {p.distance}m</span>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-[10px] font-bold text-slate-400">水深</span>
+                                                    <input type="number" className="w-14 border rounded px-1 py-1 text-center font-bold text-sm" value={p.depth || ''} onChange={e => updatePointDepth(idx, e.target.value)} />
+                                                    <span className="text-[10px] font-bold text-slate-400">cm</span>
+                                                </div>
+                                            </div>
+                                            {p.isMeasurementPoint && p.depth > 0 && (
+                                                <div className="space-y-3">
+                                                    <div className="bg-slate-900 text-[10px] text-white p-2 rounded-lg flex justify-around">
+                                                        {p.method === '1-point' ? <span>底からの高さ: <b className="text-blue-400">{(p.depth * 0.4).toFixed(1)}</b>cm</span> :
+                                                        <div className="flex gap-4"><span>0.2d: <b className="text-blue-400">{(p.depth * 0.8).toFixed(1)}</b></span><span>0.8d: <b className="text-blue-400">{(p.depth * 0.2).toFixed(1)}</b></span></div>}
+                                                    </div>
+                                                    <LayerInput measurements={p.method === '1-point' ? p.velocities.v60 : p.velocities.v20} onUpdate={(vi, v) => updateVelocity(idx, p.method === '1-point' ? 'v60' : 'v20', vi, v)} onAdd={() => addMeasurementSlot(idx, p.method === '1-point' ? 'v60' : 'v20')} />
+                                                    {p.method === '2-point' && <LayerInput measurements={p.velocities.v80} onUpdate={(vi, v) => updateVelocity(idx, 'v80', vi, v)} onAdd={() => addMeasurementSlot(idx, 'v80')} />}
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                                {points.length > 0 && (
+                                    <button onClick={() => {setShowResults(true); setIsMinimized(false);}} className="w-full bg-emerald-600 text-white font-black py-4 rounded-2xl shadow-xl flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-95 transition-all text-lg">
+                                        <Icon name="check-circle-2" size={24}/> 解析実行
+                                    </button>
+                                )}
+                            </section>
+                        </div>
+                    </main>
+
+                    {/* Side Panel UI */}
+                    {showResults && (
+                        <aside className={`fixed bg-slate-900 text-white shadow-2xl transition-all duration-300 z-50 side-panel-ui
+                            ${isMinimized ? 'h-14 w-full bottom-0 md:w-80 md:h-14 md:right-6 md:bottom-6 md:rounded-2xl' : 'h-[65vh] w-full bottom-0 md:h-screen md:w-80 md:right-0 md:top-0 md:bottom-auto'}`}>
+                            
+                            <div className="flex justify-between items-center px-5 h-14 border-b border-white/10">
+                                <div className="flex items-center gap-2">
+                                    <Icon name="activity" size={18} className="text-emerald-400" />
+                                    <span className="text-xs font-bold uppercase tracking-widest">Result Panel</span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <button onClick={() => setIsMinimized(!isMinimized)} className="p-2 hover:bg-white/10 rounded-lg">{isMinimized ? <Icon name="maximize-2" /> : <Icon name="minimize-2" />}</button>
+                                    <button onClick={() => setShowResults(false)} className="p-2 hover:bg-white/10 rounded-lg"><Icon name="x" /></button>
+                                </div>
+                            </div>
+
+                            {!isMinimized && (
+                                <div className="p-6 space-y-6 overflow-y-auto h-[calc(100%-3.5rem)]">
+                                    <div className="space-y-4">
+                                        <div className="bg-white/5 p-4 rounded-2xl border border-white/10">
+                                            <p className="text-[10px] text-white/40 font-bold mb-1 uppercase tracking-wider">流量 (m³/s)</p>
+                                            <p className="text-4xl font-black text-blue-400 leading-none">{qSum.toFixed(5)}</p>
+                                        </div>
+                                        <div className="bg-white/5 p-4 rounded-2xl border border-white/10">
+                                            <p className="text-[10px] text-white/40 font-bold mb-1 uppercase tracking-wider">流量 (L/min)</p>
+                                            <p className="text-4xl font-black text-emerald-400 leading-none">{(qSum * 60000).toLocaleString(undefined, {maximumFractionDigits:1})}</p>
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-3 bg-white/5 p-4 rounded-2xl text-[11px] text-white/70">
+                                        <div className="flex justify-between border-b border-white/5 pb-1"><span>地点:</span><span className="text-white font-bold">{basicInfo.location || '-'}</span></div>
+                                        <div className="flex justify-between border-b border-white/5 pb-1"><span>日時:</span><span className="text-white">{basicInfo.date}</span></div>
+                                        <div className="flex justify-between border-b border-white/5 pb-1"><span>水温/EC:</span><span className="text-white">{basicInfo.waterTemp}°C / {basicInfo.ec} mS/m</span></div>
+                                        {basicInfo.memo && <div className="pt-2"><p className="text-white/30 mb-1">備考:</p><p className="text-white italic leading-relaxed">{basicInfo.memo}</p></div>}
+                                    </div>
+
+                                    <button onClick={() => window.print()} className="w-full bg-white text-slate-900 py-4 rounded-xl font-black text-sm flex items-center justify-center gap-2 shadow-lg hover:bg-slate-200 active:scale-95 transition-all">
+                                        <Icon name="file-text" size={18}/> レポートを印刷
+                                    </button>
+                                </div>
+                            )}
+                        </aside>
+                    )}
+                </div>
+            );
+        };
+
+        const LayerInput = ({ measurements, onUpdate, onAdd }) => (
+            <div className="flex flex-wrap gap-2 items-center">
+                {measurements.map((v, i) => (
+                    <input key={i} type="number" step="0.01" placeholder={`#${i+1}`} className="w-12 border rounded-lg py-1 text-center text-xs outline-none focus:border-blue-400" value={v === null ? '' : v} onChange={e => onUpdate(i, e.target.value)} />
+                ))}
+                {measurements.length < 5 && (
+                    <button onClick={onAdd} className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-full"><Icon name="plus" size={14}/></button>
+                )}
+            </div>
+        );
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
+
